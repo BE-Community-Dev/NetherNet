@@ -10,10 +10,12 @@ public sealed class ListenConfig
     public Func<CancellationToken, Conn, CancellationTokenSource?>? ConnContext;
     public Func<CancellationToken, CancellationTokenSource?>? NegotiationContext;
     public Func<CancellationToken, Task<Identity>>? IssueServerIdentity;
+    public Func<CancellationToken, RemoteIdentity, Task<ECDsa?>>? VerifyClientIdentity;
+    [Obsolete("Use VerifyClientIdentity instead.")]
     public Func<CancellationToken, string, Task<ECDsa?>>? VerifyClientToken;
     public bool AllowAnonymous;
     public IceGatherPolicy IceGatherPolicy = IceGatherPolicy.All;
-    public bool DisableTrickleICE = true;
+    public bool DisableTrickleICE;
 }
 
 public sealed class Listener : INotifier
@@ -140,7 +142,7 @@ public sealed class Listener : INotifier
         }
     }
 
-    internal async Task IssueIncomingAsync(Conn conn) => await _incoming.Writer.WriteAsync(conn).ConfigureAwait(false);
+    internal Task IssueIncomingAsync(Conn conn) => _incoming.Writer.WriteAsync(conn).AsTask();
 
     public void Close()
     {
@@ -255,9 +257,9 @@ internal sealed class ListenerNegotiator : INegotiator
             catch (Exception e)
             {
                 Close();
-                _listener.Conf.Log?.Invoke($"error handling offer: {e}");
-                ReportError(e);
-                return;
+                await ReportErrorAsync(e).ConfigureAwait(false);
+                if (Volatile.Read(ref _remoteCanceled) == 0 && !IsClosedError(e))
+                    _listener.Conf.Log?.Invoke($"error handling offer: {e}");
             }
         }
         finally
@@ -265,6 +267,11 @@ internal sealed class ListenerNegotiator : INegotiator
             Finish();
         }
     }
+
+    private static bool IsClosedError(Exception e)
+        => e is OperationCanceledException
+            || e.Message.Contains("listener is closed", StringComparison.Ordinal)
+            || e.Message.Contains("negotiation canceled", StringComparison.Ordinal);
 
     private void Finish()
     {
@@ -278,32 +285,31 @@ internal sealed class ListenerNegotiator : INegotiator
         _listener.ReleaseSemaphore();
     }
 
-    private void ReportError(Exception err)
+    private async Task ReportErrorAsync(Exception err)
     {
         if (Volatile.Read(ref _remoteCanceled) != 0) return;
-        if (err is SignalException se) SignalError(se.Code);
+        if (err is SignalException se)
+            await SignalErrorAsync(se.Code).ConfigureAwait(false);
     }
 
-    private void SignalError(int code)
+    private async Task SignalErrorAsync(int code)
     {
-        _ = Task.Run(async () =>
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(_listener.Context);
+        cts.CancelAfter(Dialer.SignalErrorTimeout);
+        try
         {
-            try
+            await _listener.Signaling.SignalAsync(cts.Token, new Signal
             {
-                using var cts = new CancellationTokenSource(Dialer.SignalErrorTimeout);
-                await _listener.Signaling.SignalAsync(cts.Token, new Signal
-                {
-                    Type = SignalType.Error,
-                    ConnectionID = Key.ConnectionID,
-                    NetworkID = Key.NetworkID,
-                    Data = code.ToString(),
-                }).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-                // best-effort.
-            }
-        });
+                Type = SignalType.Error,
+                ConnectionID = Key.ConnectionID,
+                NetworkID = Key.NetworkID,
+                Data = code.ToString(),
+            }).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // best-effort.
+        }
     }
 
     private async Task HandleOfferAsync(Signal signal)
@@ -333,33 +339,29 @@ internal sealed class ListenerNegotiator : INegotiator
             throw SignalErrors.Wrap(new NetherNetException("obtain credentials", e), ErrorCode.SignalingTurnAuthFailed);
         }
 
+        var disableTrickleICE = SignalingExtensions.ShouldDisableTrickleIce(_listener.Conf.DisableTrickleICE, _listener.Signaling);
         var config = Peer.BuildConfiguration(credentials, _listener.Conf.IceGatherPolicy);
         var peer = Peer.CreatePeer(config);
+        var collector = new CandidateCollector(peer);
         var conn = new Conn(peer, signal.ConnectionID, signal.NetworkID, _listener.NetworkIdInternal, this);
         var established = false;
 
         try
         {
-            var opened = 0;
-            var channelsReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            peer.ondatachannel += channel =>
+            var bundledCandidates = new List<string>();
+            if (disableTrickleICE)
             {
-                for (var i = 0; i < MessageReliabilityExtensions.Capacity; i++)
+                try
                 {
-                    var r = (MessageReliability)i;
-                    if (!r.Valid(channel)) continue;
-                    conn.AttachDataChannel(channel, r);
-                    void OnOpen()
-                    {
-                        if (Interlocked.Increment(ref opened) == MessageReliabilityExtensions.Capacity)
-                            channelsReady.TrySetResult(true);
-                    }
-                    channel.onopen += OnOpen;
-                    if (channel.readyState == RTCDataChannelState.open) OnOpen();
-                    return;
+                    bundledCandidates = await collector.WaitAsync(TimeSpan.FromSeconds(5), negToken).ConfigureAwait(false);
                 }
-                conn.Close(new NetherNetException($"nethernet: invalid data channel opened: \"{channel.label}\""));
-            };
+                catch (OperationCanceledException e)
+                {
+                    throw SignalErrors.Wrap(new NetherNetException("gather local candidates", e), ErrorCode.Ice);
+                }
+                if (bundledCandidates.Count == 0)
+                    throw SignalErrors.Wrap(new NetherNetException("no local candidates were gathered"), ErrorCode.Ice);
+            }
 
             var result = peer.setRemoteDescription(new RTCSessionDescriptionInit
             {
@@ -372,15 +374,15 @@ internal sealed class ListenerNegotiator : INegotiator
             for (var i = 0; i < remoteDesc.RawCandidates.Count; i++)
                 conn.AddRemoteCandidate(remoteDesc.RawCandidates[i]);
 
+            Peer.ApplyAnswererRole(peer, remoteDesc.Dtls.Role);
+
             if (remoteDesc.Identity is not null)
             {
-                ECDsa? publicKey;
+                ECDsa publicKey;
                 try
                 {
-                    publicKey = _listener.Conf.VerifyClientToken is null
-                        ? Jwt.ClaimPublicKey(remoteDesc.Identity.Assertion.Token, false)
-                        : await _listener.Conf.VerifyClientToken(negToken, remoteDesc.Identity.Assertion.Token).ConfigureAwait(false)
-                            ?? Jwt.ClaimPublicKey(remoteDesc.Identity.Assertion.Token, false);
+                    var verified = await VerifyClientIdentityAsync(negToken, remoteDesc.Identity).ConfigureAwait(false);
+                    publicKey = verified ?? remoteDesc.Identity.PublicKey(false);
                 }
                 catch (Exception e)
                 {
@@ -404,27 +406,55 @@ internal sealed class ListenerNegotiator : INegotiator
             Identity identity;
             try
             {
-                identity = await _listener.Conf.IssueServerIdentity!(negToken).ConfigureAwait(false);
+                identity = await _listener.Conf.IssueServerIdentity!(negToken).ConfigureAwait(false)
+                    ?? throw new NetherNetException("server identity is nil");
             }
             catch (Exception e)
             {
                 throw SignalErrors.Wrap(new NetherNetException("issue server identity", e), ErrorCode.FailedToCreateIdentityAssertion);
             }
 
+            var opened = 0;
+            var channelsReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            peer.ondatachannel += channel =>
+            {
+                conn.ApplyRemoteChannelParameters(channel);
+                for (var i = 0; i < MessageReliabilityExtensions.Capacity; i++)
+                {
+                    var r = (MessageReliability)i;
+                    if (!r.Valid(channel)) continue;
+                    conn.AttachDataChannel(channel, r);
+                    void OnOpen()
+                    {
+                        if (Interlocked.Increment(ref opened) == MessageReliabilityExtensions.Capacity)
+                            channelsReady.TrySetResult(true);
+                    }
+                    channel.onopen += OnOpen;
+                    if (channel.readyState == RTCDataChannelState.open) OnOpen();
+                    return;
+                }
+                _ = Task.Run(() => conn.Close(new NetherNetException($"nethernet: invalid data channel opened: \"{channel.label}\"")));
+            };
+
             var answerInit = peer.createAnswer(null!);
             await peer.setLocalDescription(answerInit).ConfigureAwait(false);
-            var candidates = await Peer.GatherCandidatesAsync(peer, TimeSpan.FromSeconds(5), negToken).ConfigureAwait(false);
 
             var answerSdp = SdpSession.Parse(answerInit.sdp);
-            Peer.InjectCandidates(answerSdp, candidates);
+            Peer.RemoveCandidates(answerSdp);
+            if (disableTrickleICE)
+                Peer.InjectCandidates(answerSdp, bundledCandidates);
+
+            Description localDesc;
             try
             {
-                Peer.ApplyIdentity(answerSdp, identity);
+                localDesc = Peer.ApplyIdentity(answerSdp, identity);
             }
             catch (Exception e)
             {
                 throw SignalErrors.Wrap(new NetherNetException("generate identity assertion", e), ErrorCode.FailedToCreateIdentityAssertion);
             }
+            conn.LocalDescription = localDesc;
+            conn.SetLocalCandidates(localDesc.Candidates);
 
             try
             {
@@ -441,6 +471,9 @@ internal sealed class ListenerNegotiator : INegotiator
                 throw SignalErrors.Wrap(new NetherNetException("signal answer", e), ErrorCode.SignalingFailedToSend);
             }
 
+            if (!disableTrickleICE)
+                collector.StartForwarding(candidate => Peer.SignalTrickleCandidate(_listener.Signaling, conn, candidate));
+
             List<Signal> deferred;
             lock (_lock)
             {
@@ -452,11 +485,9 @@ internal sealed class ListenerNegotiator : INegotiator
             }
             foreach (var s in deferred) HandleSignal(s);
 
-            if (peer.sctp is not null)
-                conn.SetMaxSegmentPayload(peer.sctp.maxMessageSize - 1);
+            conn.SetMaxSegmentPayload(Math.Min(remoteDesc.MaxMessageSize - 1, (uint)Conn.MaxMessageSize));
 
-            await WaitChannelsReadyAsync(conn, channelsReady.Task, negToken).ConfigureAwait(false);
-            await _listener.IssueIncomingAsync(conn).ConfigureAwait(false);
+            await FinaliseConnAsync(conn, channelsReady.Task).ConfigureAwait(false);
             established = true;
         }
         finally
@@ -468,23 +499,100 @@ internal sealed class ListenerNegotiator : INegotiator
         }
     }
 
-    private async Task WaitChannelsReadyAsync(Conn conn, Task ready, CancellationToken negToken)
+    private async Task<ECDsa?> VerifyClientIdentityAsync(CancellationToken ctx, RemoteIdentity identity)
     {
-        var closedTask = Task.Delay(Timeout.Infinite, Context);
-        var connClosedTask = Task.Delay(Timeout.Infinite, conn.Context);
-        var negTask = Task.Delay(Timeout.Infinite, negToken);
-        var finished = await Task.WhenAny(ready, closedTask, connClosedTask, negTask).ConfigureAwait(false);
-        if (finished == ready) return;
+        if (_listener.Conf.VerifyClientIdentity is not null)
+            return await _listener.Conf.VerifyClientIdentity(ctx, identity).ConfigureAwait(false);
+#pragma warning disable CS0618
+        if (_listener.Conf.VerifyClientToken is not null)
+            return await _listener.Conf.VerifyClientToken(ctx, identity.Assertion.Token).ConfigureAwait(false);
+#pragma warning restore CS0618
+        return identity.PublicKey(false);
+    }
+
+    private async Task FinaliseConnAsync(Conn conn, Task channelsReady)
+    {
+        using var connCts = CreateConnContext(_listener.Conf.ConnContext, Context, TimeSpan.FromSeconds(5), conn);
+        var connToken = connCts.Token;
+        var initiallyCanceled = connToken.IsCancellationRequested;
+        try
+        {
+            if (conn.Context.IsCancellationRequested)
+                throw new NetherNetException("nethernet: connection is closed", conn.ContextCause);
+            if (Context.IsCancellationRequested)
+                throw new NetherNetException("nethernet: listener is closed");
+            if (connToken.IsCancellationRequested)
+                throw new OperationCanceledException("nethernet: negotiation deadline exceeded", connToken);
+
+            await WaitChannelsReadyAsync(conn, channelsReady, connToken).ConfigureAwait(false);
+
+            if (conn.Context.IsCancellationRequested)
+                throw new NetherNetException("nethernet: connection is closed", conn.ContextCause);
+            if (Context.IsCancellationRequested)
+                throw new NetherNetException("nethernet: listener is closed");
+            if (connToken.IsCancellationRequested)
+                throw new OperationCanceledException("nethernet: negotiation deadline exceeded", connToken);
+
+            await _listener.IssueIncomingAsync(conn).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            Exception error = e;
+            if (conn.ContextCause is not null && IsConnClosedLike(error))
+                error = new NetherNetException("nethernet: connection is closed", conn.ContextCause);
+            if (IsConnContextDeadline(connToken, initiallyCanceled))
+                error = SignalErrors.Wrap(error, ErrorCode.NegotiationTimeoutWaitingForAccept);
+            throw error;
+        }
+    }
+
+    private static bool IsConnClosedLike(Exception e)
+        => e is OperationCanceledException
+            || e.Message.Contains("connection is closed", StringComparison.Ordinal)
+            || e.Message.Contains("listener is closed", StringComparison.Ordinal)
+            || e.Message.Contains("negotiation deadline", StringComparison.Ordinal);
+
+    private bool IsConnContextDeadline(CancellationToken connToken, bool initiallyCanceled)
+    {
+        if (!connToken.IsCancellationRequested) return false;
+        if (_listener.Conf.ConnContext is not null)
+        {
+            if (initiallyCanceled) return true;
+            return !Context.IsCancellationRequested;
+        }
+        return !Context.IsCancellationRequested;
+    }
+
+    private async Task WaitChannelsReadyAsync(Conn conn, Task ready, CancellationToken waitToken)
+    {
         if (conn.Context.IsCancellationRequested)
             throw new NetherNetException("nethernet: connection is closed", conn.ContextCause);
-        if (negToken.IsCancellationRequested)
-            throw new NetherNetException("nethernet: negotiation deadline exceeded");
+
+        var closedTask = Task.Delay(Timeout.Infinite, Context);
+        var connClosedTask = Task.Delay(Timeout.Infinite, conn.Context);
+        var waitTask = Task.Delay(Timeout.Infinite, waitToken);
+        var finished = await Task.WhenAny(ready, closedTask, connClosedTask, waitTask).ConfigureAwait(false);
+        if (finished == ready) return;
+
+        if (conn.Context.IsCancellationRequested)
+            throw new NetherNetException("nethernet: connection is closed", conn.ContextCause);
+        if (waitToken.IsCancellationRequested)
+            throw new OperationCanceledException("nethernet: negotiation deadline exceeded", waitToken);
         throw new NetherNetException("nethernet: listener is closed");
     }
 
     private static CancellationTokenSource CreateContext(Func<CancellationToken, CancellationTokenSource?>? factory, CancellationToken parent, TimeSpan timeout)
     {
         var custom = factory?.Invoke(parent);
+        if (custom is not null) return custom;
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(parent);
+        cts.CancelAfter(timeout);
+        return cts;
+    }
+
+    private static CancellationTokenSource CreateConnContext(Func<CancellationToken, Conn, CancellationTokenSource?>? factory, CancellationToken parent, TimeSpan timeout, Conn conn)
+    {
+        var custom = factory?.Invoke(parent, conn);
         if (custom is not null) return custom;
         var cts = CancellationTokenSource.CreateLinkedTokenSource(parent);
         cts.CancelAfter(timeout);
@@ -523,9 +631,15 @@ public static class ListenConfigExtensions
         conf.IssueServerIdentity ??= _ =>
         {
             var key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
-            return Task.FromResult(Identity.GenerateServerIdentity(key, "self"));
+            return Task.FromResult(Identity.ServerIdentity(key, "self"));
         };
-        conf.VerifyClientToken ??= (_, token) => Task.FromResult<ECDsa?>(Jwt.ClaimPublicKey(token, false));
+        if (conf.VerifyClientIdentity is null)
+        {
+#pragma warning disable CS0618
+            if (conf.VerifyClientToken is null)
+#pragma warning restore CS0618
+                conf.VerifyClientIdentity = (_, identity) => Task.FromResult<ECDsa?>(identity.PublicKey(false));
+        }
 
         var listener = new Listener(conf, signaling, signaling.NetworkID());
         listener.Start();

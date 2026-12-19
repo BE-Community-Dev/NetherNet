@@ -19,7 +19,7 @@ public sealed class ResponsePacket : Packet
 
     public override void Read(ByteBuf r)
     {
-        var data = PacketCodec.ReadBytes(r, false);
+        var data = PacketCodec.ReadRemaining(r);
         try
         {
             ApplicationData = Convert.FromHexString(Encoding.ASCII.GetString(data));
@@ -47,21 +47,72 @@ public sealed class MessagePacket : Packet
     public override void Read(ByteBuf r)
     {
         RecipientID = r.ReadUInt64();
-        var data = PacketCodec.ReadBytes(r, false);
-        if (r.Length > 0)
-        {
-            var rest = r.ReadRemaining();
-            var combined = new byte[data.Length + rest.Length];
-            Array.Copy(data, combined, data.Length);
-            Array.Copy(rest, 0, combined, data.Length, rest.Length);
-            data = combined;
-        }
+        var data = PacketCodec.ReadRemaining(r);
         Data = Encoding.UTF8.GetString(data);
     }
 
     public override void Write(ByteBuf w)
     {
         w.WriteUInt64(RecipientID);
-        PacketCodec.WriteBytes(w, Encoding.UTF8.GetBytes(Data), false);
+        var data = Encoding.UTF8.GetBytes(Data);
+        w.WriteUInt32((uint)PacketCodec.DeclaredMessageLength(Data));
+        w.WriteBytes(data);
+    }
+}
+
+public sealed class ReliablePacket : Packet
+{
+    public ulong RecipientID;
+    public ulong Nonce;
+    public ulong Sequence;
+    public ulong SenderID;
+    public MessagePacket Message = new();
+
+    public override ushort ID() => Discovery.ID.ReliablePacket;
+
+    public override void Read(ByteBuf r)
+    {
+        RecipientID = r.ReadUInt64();
+        Nonce = r.ReadUInt64();
+        Sequence = r.ReadUInt64();
+
+        var payload = r.ReadRemaining();
+        var (header, body) = PacketCodec.ReadPayload(payload);
+        if (header.PacketID != Discovery.ID.MessagePacket)
+            throw new NetherNetException($"unexpected encapsulated packet ID: {header.PacketID}");
+        SenderID = header.SenderID;
+        Message = new MessagePacket();
+        Message.Read(body);
+    }
+
+    public override void Write(ByteBuf w)
+    {
+        w.WriteUInt64(RecipientID);
+        w.WriteUInt64(Nonce);
+        w.WriteUInt64(Sequence);
+        w.WriteBytes(PacketCodec.MarshalPayload(Message, SenderID));
+    }
+}
+
+public sealed class AcknowledgementPacket : Packet
+{
+    public ulong RecipientID;
+    public ulong Nonce;
+    public ulong Sequence;
+
+    public override ushort ID() => Discovery.ID.AcknowledgementPacket;
+
+    public override void Read(ByteBuf r)
+    {
+        RecipientID = r.ReadUInt64();
+        Nonce = r.ReadUInt64();
+        Sequence = r.ReadUInt64();
+    }
+
+    public override void Write(ByteBuf w)
+    {
+        w.WriteUInt64(RecipientID);
+        w.WriteUInt64(Nonce);
+        w.WriteUInt64(Sequence);
     }
 }

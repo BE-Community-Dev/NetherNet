@@ -7,32 +7,33 @@ public sealed class Description
 {
     public IceParameters Ice = new();
     public DtlsParameters Dtls = new();
-    public uint MaxMessageSize;
-    public IdentityData? Identity;
+    public uint MaxMessageSize = 64 << 10;
+    public RemoteIdentity? Identity;
     public List<IceCandidate> Candidates = new();
     public List<string> RawCandidates = new();
 }
 
 public static class DescriptionParser
 {
+    private const uint DefaultMaxMessageSize = 64 << 10;
+
     public static Description ParseDescription(SdpSession d)
     {
         if (d.MediaCount != 1)
             throw new NetherNetException($"unexpected number of media descriptions: {d.MediaCount}, expected 1");
 
-        if (!d.TryGetMediaAttribute("ice-ufrag", out var ufrag))
+        if (!TryGetDescriptionAttribute(d, "ice-ufrag", out var ufrag))
             throw new NetherNetException("missing ice-ufrag attribute");
-        if (!d.TryGetMediaAttribute("ice-pwd", out var pwd))
+        if (!TryGetDescriptionAttribute(d, "ice-pwd", out var pwd))
             throw new NetherNetException("missing ice-pwd attribute");
 
-        string fingerprintAttr;
-        if (!d.TryGetMediaAttribute("fingerprint", out fingerprintAttr) && !d.TryGetSessionAttribute("fingerprint", out fingerprintAttr))
+        if (!TryGetDescriptionAttribute(d, "fingerprint", out var fingerprintAttr))
             throw new NetherNetException("missing fingerprint attribute");
         var fingerprint = fingerprintAttr.Split(' ');
         if (fingerprint.Length != 2)
             throw new NetherNetException($"invalid fingerprint: {fingerprintAttr}");
 
-        IdentityData? identity = null;
+        RemoteIdentity? identity = null;
         if (d.TryGetSessionAttribute("identity", out var identityAttr))
         {
             byte[] b;
@@ -46,7 +47,7 @@ public static class DescriptionParser
             }
             try
             {
-                identity = IdentityData.Parse(b);
+                identity = RemoteIdentity.Parse(b);
             }
             catch (JsonException e)
             {
@@ -54,7 +55,7 @@ public static class DescriptionParser
             }
         }
 
-        if (!d.TryGetMediaAttribute("setup", out var setup))
+        if (!TryGetDescriptionAttribute(d, "setup", out var setup))
             throw new NetherNetException("missing setup attribute");
         var role = setup switch
         {
@@ -64,10 +65,12 @@ public static class DescriptionParser
             _ => throw new NetherNetException($"invalid setup attribute: {setup}"),
         };
 
-        if (!d.TryGetMediaAttribute("max-message-size", out var maxMessageSizeAttr))
-            throw new NetherNetException("missing max-message-size attribute");
-        if (!uint.TryParse(maxMessageSizeAttr, NumberStyles.None, CultureInfo.InvariantCulture, out var maxMessageSize))
-            throw new NetherNetException($"parse max-message-size attribute as uint32: {maxMessageSizeAttr}");
+        var maxMessageSize = DefaultMaxMessageSize;
+        if (d.TryGetMediaAttribute("max-message-size", out var maxMessageSizeAttr))
+        {
+            if (!uint.TryParse(maxMessageSizeAttr, NumberStyles.None, CultureInfo.InvariantCulture, out maxMessageSize))
+                throw new NetherNetException($"parse max-message-size attribute as uint32: {maxMessageSizeAttr}");
+        }
         if (maxMessageSize <= 1)
             throw new NetherNetException($"max-message-size attribute must exceed one byte: {maxMessageSize}");
 
@@ -100,5 +103,15 @@ public static class DescriptionParser
             Candidates = candidates,
             RawCandidates = rawCandidates,
         };
+    }
+
+    private static bool TryGetDescriptionAttribute(SdpSession d, string key, out string value)
+    {
+        if (d.TryGetMediaAttribute(key, out value) && value.Length != 0)
+            return true;
+        if (d.TryGetSessionAttribute(key, out value) && value.Length != 0)
+            return true;
+        value = "";
+        return false;
     }
 }

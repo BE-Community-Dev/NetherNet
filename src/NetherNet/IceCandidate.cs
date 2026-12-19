@@ -99,6 +99,7 @@ public static class IceCandidateParser
         if (i < parts.Length && parts[i++] == "typ" && i < parts.Length)
             candidate.Typ = IceCandidateExtensions.ParseType(parts[i++]);
 
+        var hasRelatedPort = false;
         while (i < parts.Length)
         {
             switch (parts[i])
@@ -108,8 +109,10 @@ public static class IceCandidateParser
                     i++;
                     break;
                 case "rport":
-                    if (i + 1 < parts.Length && ushort.TryParse(parts[i + 1], NumberStyles.None, CultureInfo.InvariantCulture, out var rport))
-                        candidate.RelatedPort = rport;
+                    if (i + 1 >= parts.Length || !ushort.TryParse(parts[i + 1], NumberStyles.None, CultureInfo.InvariantCulture, out var rport))
+                        throw new NetherNetException($"parse related port: {parts[i + 1 < parts.Length ? i + 1 : i]}");
+                    candidate.RelatedPort = rport;
+                    hasRelatedPort = true;
                     i += 2;
                     break;
                 case "tcptype":
@@ -121,13 +124,16 @@ public static class IceCandidateParser
                     break;
             }
         }
+        if (candidate.RelatedAddress.Length != 0 && !hasRelatedPort)
+            throw new NetherNetException("parse related port: missing rport");
         return candidate;
     }
 
-    public static string FormatIceCandidate(int id, IceCandidate candidate, IceParameters iceParams)
+    public static string FormatIceCandidate(int id, IceCandidate candidate, IceParameters iceParams, bool prefixed = true)
     {
         var b = new StringBuilder();
-        b.Append("candidate:").Append(candidate.Foundation).Append(' ').Append('1').Append(' ');
+        if (prefixed) b.Append("candidate:");
+        b.Append(candidate.Foundation).Append(' ').Append('1').Append(' ');
         b.Append(candidate.Protocol.ToShortString()).Append(' ');
         b.Append(candidate.Priority.ToString(CultureInfo.InvariantCulture)).Append(' ');
         b.Append(candidate.Address).Append(' ');

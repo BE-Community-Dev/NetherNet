@@ -52,10 +52,13 @@ public sealed class Status
         var text = string.Format(
             CultureInfo.InvariantCulture,
             "MCPE;{0};{1};{2};{3};{4};{5};{6};{7};{8};19132;19132;0;",
-            ServerName, Protocol, Version, PlayerCount, MaxPlayerCount,
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), LevelName, gameType, GameType);
+            PongField(ServerName), Protocol, PongField(Version), PlayerCount, MaxPlayerCount,
+            Random.Shared.NextInt64(), PongField(LevelName), gameType, GameType);
         return System.Text.Encoding.UTF8.GetBytes(text);
     }
+
+    // RakNet pong data has no escaping for the ';' separator, so replace it to keep fields aligned.
+    private static string PongField(string value) => value.Replace(';', ' ');
 
     public static Status RakNetPongData(byte[] b)
     {

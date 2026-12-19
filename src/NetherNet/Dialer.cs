@@ -9,6 +9,8 @@ public sealed class Dialer
     public ulong ConnectionID;
     public Action<string>? Log;
     public Identity? Identity;
+    public Func<CancellationToken, RemoteIdentity, Task<ECDsa?>>? VerifyServerIdentity;
+    [Obsolete("Use VerifyServerIdentity instead.")]
     public Func<CancellationToken, string, string, Task<ECDsa?>>? VerifyServerToken;
     public bool AllowIdentitylessServer;
     public IceGatherPolicy IceGatherPolicy = IceGatherPolicy.All;
@@ -32,7 +34,10 @@ public sealed class Dialer
     public async Task<Conn> DialContextAsync(CancellationToken ctx, string networkID, ISignaling signaling)
     {
         if (ConnectionID == 0) ConnectionID = RandomUInt64();
-        VerifyServerToken ??= (_, token, _) => Task.FromResult<ECDsa?>(Jwt.ClaimPublicKey(token, true));
+#pragma warning disable CS0618
+        if (VerifyServerIdentity is null && VerifyServerToken is null)
+#pragma warning restore CS0618
+            VerifyServerIdentity = (_, identity) => Task.FromResult<ECDsa?>(identity.PublicKey(true));
 
         var credentialsFunc = Credentials ?? signaling.CredentialsAsync;
         var credentials = await credentialsFunc(ctx).ConfigureAwait(false);
@@ -49,14 +54,21 @@ public sealed class Dialer
 
         var config = Peer.BuildConfiguration(credentials, IceGatherPolicy);
         var peer = Peer.CreatePeer(config);
+        var collector = new CandidateCollector(peer);
         var conn = new Conn(peer, ConnectionID, networkID, signaling.NetworkID(), new DialerNegotiator(Stop));
 
         var opened = 0;
         var channelsOpened = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        peer.ondatachannel += channel =>
+        {
+            // For client connections, the server should never open a data channel.
+            _ = Task.Run(() => conn.Close(new NetherNetException($"data channel \"{channel.label}\" was unexpectedly opened by remote peer")));
+        };
         for (var i = 0; i < MessageReliabilityExtensions.Capacity; i++)
         {
             var r = (MessageReliability)i;
-            var dc = await peer.createDataChannel(r.Label(), r.Parameters()).ConfigureAwait(false);
+            var parameters = r.Parameters();
+            var dc = await peer.createDataChannel(r.Label(), parameters).ConfigureAwait(false);
             conn.AttachDataChannel(dc, r);
             void OnOpen()
             {
@@ -69,14 +81,31 @@ public sealed class Dialer
 
         try
         {
+            var disableTrickleICE = SignalingExtensions.ShouldDisableTrickleIce(DisableTrickleICE, signaling);
             var offerInit = peer.createOffer(null!);
             await peer.setLocalDescription(offerInit).ConfigureAwait(false);
-            var candidates = await Peer.GatherCandidatesAsync(peer, TimeSpan.FromSeconds(5), ctx).ConfigureAwait(false);
 
             var sdp = SdpSession.Parse(offerInit.sdp);
-            Peer.InjectCandidates(sdp, candidates);
-            conn.SetLocalCandidates(candidates.Select(IceCandidateParser.ParseRemoteCandidate).ToList());
-            if (Identity is not null) Peer.ApplyIdentity(sdp, Identity);
+            List<string> candidates;
+            if (disableTrickleICE)
+            {
+                candidates = await collector.WaitAsync(TimeSpan.FromSeconds(5), ctx).ConfigureAwait(false);
+                Peer.InjectCandidates(sdp, candidates);
+            }
+            else
+            {
+                candidates = new List<string>();
+                Peer.RemoveCandidates(sdp);
+            }
+
+            Description localDesc;
+            if (Identity is not null)
+                localDesc = Peer.ApplyIdentity(sdp, Identity);
+            else
+                localDesc = DescriptionParser.ParseDescription(sdp);
+            localDesc.Candidates = candidates.Select(IceCandidateParser.ParseRemoteCandidate).ToList();
+            conn.LocalDescription = localDesc;
+            conn.SetLocalCandidates(localDesc.Candidates);
 
             await signaling.SignalAsync(ctx, new Signal
             {
@@ -85,6 +114,12 @@ public sealed class Dialer
                 ConnectionID = ConnectionID,
                 NetworkID = networkID,
             }).ConfigureAwait(false);
+
+            if (!disableTrickleICE)
+            {
+                collector.StartForwarding(candidate => Peer.SignalTrickleCandidate(signaling, conn, candidate));
+                conn.SetLocalCandidates(collector.Snapshot().Select(IceCandidateParser.ParseRemoteCandidate).ToList());
+            }
 
             while (true)
             {
@@ -104,7 +139,15 @@ public sealed class Dialer
 
                 if (signal.Type != SignalType.Answer)
                 {
-                    conn.HandleSignal(signal);
+                    try
+                    {
+                        conn.HandleSignal(signal);
+                    }
+                    catch (Exception e)
+                    {
+                        SignalError(signaling, networkID, ErrorCode.IncomingConnectionIgnored);
+                        throw new NetherNetException("handle signal", e);
+                    }
                     continue;
                 }
 
@@ -123,8 +166,17 @@ public sealed class Dialer
 
                 if (desc.Identity is not null)
                 {
-                    var publicKey = await VerifyServerToken!(ctx, desc.Identity.Assertion.Token, desc.Identity.IdentityProvider.Domain).ConfigureAwait(false)
-                        ?? Jwt.ClaimPublicKey(desc.Identity.Assertion.Token, true);
+                    ECDsa publicKey;
+                    try
+                    {
+                        var verified = await VerifyServerIdentityAsync(ctx, desc.Identity).ConfigureAwait(false);
+                        publicKey = verified ?? desc.Identity.PublicKey(true);
+                    }
+                    catch (Exception e)
+                    {
+                        SignalError(signaling, networkID, ErrorCode.IdentityNotAllowed);
+                        throw new NetherNetException("verify server identity token", e);
+                    }
                     try
                     {
                         desc.Identity.Verify(desc, publicKey);
@@ -148,16 +200,28 @@ public sealed class Dialer
                     sdp = Peer.SanitizeForPeer(signal.Data),
                 });
                 if (result != SetDescriptionResultEnum.OK)
+                {
+                    SignalError(signaling, networkID, ErrorCode.FailedToSetRemoteDescription);
                     throw new NetherNetException($"set remote description failed: {result}");
+                }
 
                 for (var i = 0; i < desc.RawCandidates.Count; i++)
-                    conn.AddRemoteCandidate(desc.RawCandidates[i]);
+                {
+                    try
+                    {
+                        conn.AddRemoteCandidate(desc.RawCandidates[i]);
+                    }
+                    catch (Exception e)
+                    {
+                        SignalError(signaling, networkID, ErrorCode.FailedToSetRemoteDescription);
+                        throw new NetherNetException("add inline answer candidate", e);
+                    }
+                }
 
                 _ = HandleConnAsync(conn, notifier);
 
                 await WaitReadyAsync(peer, conn, channelsOpened.Task, ctx).ConfigureAwait(false);
-                if (peer.sctp is not null)
-                    conn.SetMaxSegmentPayload(peer.sctp.maxMessageSize - 1);
+                conn.SetMaxSegmentPayload(Math.Min(desc.MaxMessageSize - 1, (uint)Conn.MaxMessageSize));
                 return conn;
             }
         }
@@ -167,6 +231,17 @@ public sealed class Dialer
             conn.Close();
             throw;
         }
+    }
+
+    private async Task<ECDsa?> VerifyServerIdentityAsync(CancellationToken ctx, RemoteIdentity identity)
+    {
+        if (VerifyServerIdentity is not null)
+            return await VerifyServerIdentity(ctx, identity).ConfigureAwait(false);
+#pragma warning disable CS0618
+        if (VerifyServerToken is not null)
+            return await VerifyServerToken(ctx, identity.Assertion.Token, identity.Provider.Domain).ConfigureAwait(false);
+#pragma warning restore CS0618
+        return identity.PublicKey(true);
     }
 
     private async Task<Signal?> ReadSignalAsync(DialerNotifier notifier, CancellationToken ctx, Conn conn, ISignaling signaling)
@@ -231,21 +306,22 @@ public sealed class Dialer
 
     private static async Task WaitReadyAsync(RTCPeerConnection peer, Conn conn, Task channelsOpened, CancellationToken ctx)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(30);
         while (true)
         {
             if (conn.Context.IsCancellationRequested)
                 throw new NetherNetException("nethernet: connection is closed", conn.ContextCause);
             if (ctx.IsCancellationRequested)
-                throw new NetherNetException("nethernet: negotiation deadline exceeded");
+                throw new OperationCanceledException("nethernet: negotiation deadline exceeded", ctx);
             var state = peer.connectionState;
             if (state is RTCPeerConnectionState.failed or RTCPeerConnectionState.closed)
+            {
+                if (conn.ContextCause is not null)
+                    throw new NetherNetException("nethernet: connection is closed", conn.ContextCause);
                 throw new NetherNetException($"nethernet: peer connection entered unrecoverable state: {state}");
+            }
             if (state == RTCPeerConnectionState.connected && channelsOpened.IsCompleted)
                 return;
-            if (DateTime.UtcNow > deadline)
-                throw new NetherNetException("nethernet: timed out waiting for peer connection");
-            await Task.Delay(50, CancellationToken.None).ConfigureAwait(false);
+            await Task.Delay(20, CancellationToken.None).ConfigureAwait(false);
         }
     }
 
@@ -255,7 +331,8 @@ public sealed class Dialer
         {
             try
             {
-                using var cts = new CancellationTokenSource(SignalErrorTimeout);
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(signaling.Context);
+                cts.CancelAfter(SignalErrorTimeout);
                 await signaling.SignalAsync(cts.Token, new Signal
                 {
                     Type = SignalType.Error,

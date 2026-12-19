@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Threading.Channels;
 using SIPSorcery.Net;
 
 namespace NetherNet;
@@ -11,6 +14,10 @@ public interface INegotiator
 public sealed class Conn : IDisposable
 {
     internal const int MaxMessageSize = 262143;
+    private const int CloseDrainTimeoutMs = 3000;
+    private const int DrainPollIntervalMs = 5;
+    private const int CloseLingerMs = 100;
+    private const int ReadLoopEndTimeoutMs = 1000;
 
     internal RTCPeerConnection Peer;
     internal Description LocalDescription = new();
@@ -20,21 +27,31 @@ public sealed class Conn : IDisposable
     internal string LocalNetworkID = "";
     internal INegotiator? Negotiator;
 
+    public ECDsa? PublicKeyOrNull => PublicKey;
+
     private readonly NetherDataChannel?[] _channels = new NetherDataChannel?[MessageReliabilityExtensions.Capacity];
     private readonly ReaderWriterLockSlim _channelsLock = new();
     private uint _maxSegmentPayload = MaxMessageSize;
 
     private readonly SemaphoreSlim _readLock = new(1, 1);
-    private List<byte> _readBuf = new();
+    private byte[] _readBuf = Array.Empty<byte>();
+    private int _readPos;
 
     private readonly CancellationTokenSource _cts = new();
     private Exception? _cause;
     private int _closed;
+    private int _closing;
 
     internal readonly TaskCompletionSource CandidateReceived = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<IceCandidate> _remoteCandidates = new();
     private readonly List<IceCandidate> _localCandidates = new();
     private readonly object _candidatesLock = new();
+
+    private readonly ConcurrentDictionary<string, DateTime> _stunRequests = new();
+    private long _latencyTicks;
+    private readonly ConcurrentDictionary<ushort, RemoteChannelParameters> _remoteChannelParameters = new();
+
+    private readonly record struct RemoteChannelParameters(bool Ordered, ushort? MaxRetransmits, ushort? MaxPacketLifeTime);
 
     internal Conn(RTCPeerConnection peer, ulong id, string networkID, string localNetworkID, INegotiator? negotiator)
     {
@@ -43,13 +60,99 @@ public sealed class Conn : IDisposable
         NetworkID = networkID;
         LocalNetworkID = localNetworkID;
         Negotiator = negotiator;
+        AttachStunTiming();
+        AttachTransportHandlers();
+        AttachRemoteChannelParameters();
+    }
+
+    private void AttachRemoteChannelParameters()
+    {
+        if (Peer.sctp is null) return;
+        Peer.sctp.RTCSctpAssociation.OnNewDataChannel += (streamId, type, _, reliability, _, _) =>
+        {
+            var ordered = type is not (DataChannelTypes.DATA_CHANNEL_RELIABLE_UNORDERED
+                or DataChannelTypes.DATA_CHANNEL_PARTIAL_RELIABLE_REXMIT_UNORDERED
+                or DataChannelTypes.DATA_CHANNEL_PARTIAL_RELIABLE_TIMED_UNORDERED);
+            ushort? maxRetransmits = type is DataChannelTypes.DATA_CHANNEL_PARTIAL_RELIABLE_REXMIT
+                or DataChannelTypes.DATA_CHANNEL_PARTIAL_RELIABLE_REXMIT_UNORDERED
+                ? (ushort)Math.Min(reliability, ushort.MaxValue)
+                : null;
+            ushort? maxPacketLifeTime = type is DataChannelTypes.DATA_CHANNEL_PARTIAL_RELIABLE_TIMED
+                or DataChannelTypes.DATA_CHANNEL_PARTIAL_RELIABLE_TIMED_UNORDERED
+                ? (ushort)Math.Min(reliability, ushort.MaxValue)
+                : null;
+            _remoteChannelParameters[streamId] = new RemoteChannelParameters(ordered, maxRetransmits, maxPacketLifeTime);
+        };
+    }
+
+    internal void ApplyRemoteChannelParameters(RTCDataChannel channel)
+    {
+        if (!channel.id.HasValue) return;
+        if (!_remoteChannelParameters.TryRemove(channel.id.Value, out var parameters)) return;
+        channel.ordered = parameters.Ordered;
+        channel.maxRetransmits = parameters.MaxRetransmits;
+        channel.maxPacketLifeTime = parameters.MaxPacketLifeTime;
+    }
+
+    private void AttachTransportHandlers()
+    {
+        Peer.oniceconnectionstatechange += state =>
+        {
+            if (state is RTCIceConnectionState.failed or RTCIceConnectionState.closed)
+                _ = Task.Run(() => Close(new NetherNetException($"nethernet: ICE transport entered unrecoverable state: {state}")));
+        };
+        Peer.onconnectionstatechange += state =>
+        {
+            if (state is RTCPeerConnectionState.failed or RTCPeerConnectionState.closed)
+                _ = Task.Run(() => Close(new NetherNetException($"nethernet: peer connection entered unrecoverable state: {state}")));
+        };
+        if (Peer.sctp is not null)
+        {
+            Peer.sctp.OnStateChanged += state =>
+            {
+                if (state == RTCSctpTransportState.Closed)
+                    _ = Task.Run(() => Close(new NetherNetException("nethernet: SCTP transport closed")));
+            };
+        }
+    }
+
+    private void AttachStunTiming()
+    {
+        var rtp = Peer.GetRtpChannel();
+        if (rtp is null) return;
+        rtp.OnStunMessageSent += (message, _, _) =>
+        {
+            if (message.Header.MessageType != STUNMessageTypesEnum.BindingRequest)
+                return;
+            if (message.Header.TransactionId is null || message.Header.TransactionId.Length == 0)
+                return;
+            var key = Convert.ToHexString(message.Header.TransactionId);
+            _stunRequests[key] = DateTime.UtcNow;
+            if (_stunRequests.Count > 128)
+            {
+                var cutoff = DateTime.UtcNow.AddSeconds(-10);
+                foreach (var pair in _stunRequests)
+                    if (pair.Value < cutoff) _stunRequests.TryRemove(pair.Key, out _);
+            }
+        };
+        rtp.OnStunMessageReceived += (message, _, _) =>
+        {
+            if (message.Header.MessageType != STUNMessageTypesEnum.BindingSuccessResponse)
+                return;
+            if (message.Header.TransactionId is null || message.Header.TransactionId.Length == 0)
+                return;
+            var key = Convert.ToHexString(message.Header.TransactionId);
+            if (!_stunRequests.TryRemove(key, out var sent))
+                return;
+            var elapsed = DateTime.UtcNow - sent;
+            if (elapsed > TimeSpan.Zero)
+                Volatile.Write(ref _latencyTicks, elapsed.Ticks);
+        };
     }
 
     public CancellationToken Context => _cts.Token;
 
-    public Exception? ContextCause => _cause;
-
-    public ECDsa? PublicKeyOrNull => PublicKey;
+    public Exception? ContextCause => Volatile.Read(ref _cause);
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0;
 
@@ -58,15 +161,22 @@ public sealed class Conn : IDisposable
         _readLock.Wait();
         try
         {
-            if (_readBuf.Count == 0)
+            if (_readPos >= _readBuf.Length)
             {
-                var pk = ReceiveAsync(MessageReliability.Reliable).GetAwaiter().GetResult();
-                _readBuf = new List<byte>(pk);
+                _readBuf = ReceiveAsync(MessageReliability.Reliable).GetAwaiter().GetResult();
+                _readPos = 0;
             }
-            var n = Math.Min(b.Length, _readBuf.Count);
-            _readBuf.CopyTo(0, b, 0, n);
-            _readBuf.RemoveRange(0, n);
-            if (_readBuf.Count == 0) _readBuf.Clear();
+            var n = Math.Min(b.Length, _readBuf.Length - _readPos);
+            if (n > 0)
+            {
+                Array.Copy(_readBuf, _readPos, b, 0, n);
+                _readPos += n;
+            }
+            if (_readPos >= _readBuf.Length)
+            {
+                _readBuf = Array.Empty<byte>();
+                _readPos = 0;
+            }
             return n;
         }
         finally
@@ -84,12 +194,33 @@ public sealed class Conn : IDisposable
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, ctx);
         try
         {
-            return await channel.Packets.ReadAsync(linked.Token).ConfigureAwait(false);
+            if (channel.TryTake(out var pending))
+                return pending;
+            if (_cts.IsCancellationRequested)
+                return await TakePendingOrThrowAsync(channel).ConfigureAwait(false);
+            var packet = await channel.ReadAsync(linked.Token).ConfigureAwait(false);
+            if (packet is not null)
+                return packet;
+            return await TakePendingOrThrowAsync(channel).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_cts.IsCancellationRequested)
         {
-            throw new NetherNetException("nethernet: connection is closed", _cause);
+            return await TakePendingOrThrowAsync(channel).ConfigureAwait(false);
         }
+        catch (ChannelClosedException)
+        {
+            if (channel.TryTake(out var pending))
+                return pending;
+            return await TakePendingOrThrowAsync(channel).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<byte[]> TakePendingOrThrowAsync(NetherDataChannel channel)
+    {
+        var packet = await channel.WaitPendingAsync(TimeSpan.FromMilliseconds(ReadLoopEndTimeoutMs)).ConfigureAwait(false);
+        if (packet is not null)
+            return packet;
+        throw new NetherNetException("nethernet: connection is closed", _cause);
     }
 
     public byte[] Receive(MessageReliability r) => ReceiveAsync(r).GetAwaiter().GetResult();
@@ -106,7 +237,7 @@ public sealed class Conn : IDisposable
         if ((byte)reliability >= MessageReliabilityExtensions.Capacity)
             throw new NetherNetException($"invalid message reliability: {(byte)reliability}");
 
-        var segmentSize = (int)_maxSegmentPayload;
+        var segmentSize = (int)Volatile.Read(ref _maxSegmentPayload);
         if (segmentSize == 0) segmentSize = MaxMessageSize;
 
         if (reliability == MessageReliability.Unreliable && data.Length > segmentSize)
@@ -114,36 +245,55 @@ public sealed class Conn : IDisposable
 
         var d = Channel(reliability) ?? throw new NetherNetException($"nethernet: data channel {reliability.Label()} is not available");
 
-        var totalSegments = data.Length == 0 ? 0 : (data.Length - 1) / segmentSize + 1;
-        if (totalSegments > byte.MaxValue)
-            throw new NetherNetException($"data too large: {data.Length} bytes requires {totalSegments} segments (max {byte.MaxValue})");
-
-        var remaining = totalSegments - 1;
-        var n = 0;
-        for (var i = 0; i < data.Length; i += segmentSize)
+        lock (d.SendLock)
         {
-            var len = Math.Min(segmentSize, data.Length - i);
-            var frag = new byte[1 + len];
-            frag[0] = (byte)remaining;
-            Array.Copy(data, i, frag, 1, len);
+            var totalSegments = data.Length == 0 ? 0 : (data.Length - 1) / segmentSize + 1;
+            if (totalSegments > byte.MaxValue)
+                throw new NetherNetException($"data too large: {data.Length} bytes requires {totalSegments} segments (max {byte.MaxValue})");
+
+            var remaining = totalSegments - 1;
+            var n = 0;
+            byte[]? buffer = null;
             try
             {
-                d.Send(frag);
+                for (var i = 0; i < data.Length; i += segmentSize)
+                {
+                    var len = Math.Min(segmentSize, data.Length - i);
+                    if (buffer is null || buffer.Length < len + 1)
+                        buffer = d.AcquireSendBuffer(len + 1);
+                    buffer[0] = (byte)remaining;
+                    Array.Copy(data, i, buffer, 1, len);
+                    try
+                    {
+                        d.Send(buffer, 0, len + 1);
+                    }
+                    catch (Exception e)
+                    {
+                        throw new NetherNetException($"write segment #{totalSegments - 1 - remaining}", ClosedWriteError(e));
+                    }
+                    n += len;
+                    remaining--;
+                }
             }
-            catch (Exception e)
+            finally
             {
-                throw new NetherNetException($"write segment #{totalSegments - 1 - remaining}", ClosedWriteError(e));
+                if (buffer is not null)
+                    d.ReturnSendBuffer(buffer);
             }
-            n += len;
-            remaining--;
+            return n;
         }
-        return n;
     }
 
     private static Exception ClosedWriteError(Exception? cause)
-        => cause ?? new NetherNetException("nethernet: connection is closed");
+    {
+        if (cause is NetherNetException nne && nne.Message == "nethernet: connection is closed")
+            return nne;
+        return cause is null
+            ? new NetherNetException("nethernet: connection is closed")
+            : new NetherNetException("nethernet: connection is closed", cause);
+    }
 
-    public TimeSpan Latency => TimeSpan.Zero;
+    public TimeSpan Latency => TimeSpan.FromTicks(Volatile.Read(ref _latencyTicks) / 2);
 
     public Addr LocalAddr()
     {
@@ -152,12 +302,31 @@ public sealed class Conn : IDisposable
             NetworkID = LocalNetworkID,
             ConnectionID = Id,
         };
+        var candidates = new List<IceCandidate>();
+        var seen = new HashSet<string>();
         lock (_candidatesLock)
         {
-            addr.Candidates = new List<IceCandidate>(_localCandidates);
+            foreach (var candidate in _localCandidates)
+                if (seen.Add(CandidateKey(candidate))) candidates.Add(candidate);
         }
+        var channel = Peer.GetRtpChannel();
+        if (channel is not null)
+        {
+            foreach (var candidate in channel.Candidates)
+            {
+                var converted = ToIceCandidate(candidate);
+                if (seen.Add(CandidateKey(converted))) candidates.Add(converted);
+            }
+        }
+        addr.Candidates = candidates;
+        var pair = channel?.NominatedEntry;
+        if (pair is not null)
+            addr.SelectedCandidate = ToIceCandidate(pair.LocalCandidate);
         return addr;
     }
+
+    private static string CandidateKey(IceCandidate candidate)
+        => $"{candidate.Foundation}|{candidate.Component}|{candidate.Protocol}|{candidate.Address}|{candidate.Port}|{candidate.Typ}|{candidate.RelatedAddress}|{candidate.RelatedPort}";
 
     public Addr RemoteAddr()
     {
@@ -170,8 +339,32 @@ public sealed class Conn : IDisposable
         {
             addr.Candidates = new List<IceCandidate>(_remoteCandidates);
         }
+        var pair = Peer.GetRtpChannel()?.NominatedEntry;
+        if (pair is not null)
+            addr.SelectedCandidate = ToIceCandidate(pair.RemoteCandidate);
         return addr;
     }
+
+    private static IceCandidate ToIceCandidate(RTCIceCandidate candidate) => new()
+    {
+        Foundation = candidate.foundation ?? "",
+        Priority = candidate.priority,
+        Address = candidate.address ?? "",
+        Protocol = candidate.protocol == RTCIceProtocol.tcp ? IceProtocol.Tcp : IceProtocol.Udp,
+        Port = candidate.port,
+        Component = candidate.component == RTCIceComponent.rtcp ? (ushort)2 : (ushort)1,
+        Typ = candidate.type switch
+        {
+            RTCIceCandidateType.host => IceCandidateType.Host,
+            RTCIceCandidateType.srflx => IceCandidateType.Srflx,
+            RTCIceCandidateType.prflx => IceCandidateType.Prflx,
+            RTCIceCandidateType.relay => IceCandidateType.Relay,
+            _ => IceCandidateType.Host,
+        },
+        TcpType = candidate.tcpType.ToString().ToLowerInvariant(),
+        RelatedAddress = candidate.relatedAddress ?? "",
+        RelatedPort = candidate.relatedPort,
+    };
 
     internal void SetLocalCandidates(IEnumerable<IceCandidate> candidates)
     {
@@ -182,7 +375,11 @@ public sealed class Conn : IDisposable
         }
     }
 
-    internal void SetMaxSegmentPayload(uint value) => _maxSegmentPayload = value;
+    internal void SetMaxSegmentPayload(uint value)
+    {
+        if (value == 0) value = MaxMessageSize;
+        Volatile.Write(ref _maxSegmentPayload, value);
+    }
 
     internal void AttachDataChannel(RTCDataChannel channel, MessageReliability reliability)
     {
@@ -198,7 +395,13 @@ public sealed class Conn : IDisposable
                 _ = Task.Run(() => Close(new NetherNetException($"nethernet: handle message in {reliability.Label()}", e)));
             }
         };
-        channel.onclose += () => _ = Task.Run(() => Close(new NetherNetException($"nethernet: data channel \"{reliability.Label()}\" closed by remote peer")));
+        channel.onclose += () =>
+        {
+            wrapped.Stop();
+            wrapped.EndRead();
+            if (Volatile.Read(ref _closed) == 0 && Volatile.Read(ref _closing) == 0)
+                _ = Task.Run(() => Close(new NetherNetException($"nethernet: data channel \"{reliability.Label()}\" closed by remote peer")));
+        };
 
         if (StoreChannel(reliability, wrapped) is not null)
             _ = Task.Run(() => Close(new NetherNetException($"nethernet: data channel created for same reliability parameters: \"{reliability.Label()}\"")));
@@ -258,7 +461,8 @@ public sealed class Conn : IDisposable
             case SignalType.Error:
                 var code = Signal.ParseSignalErrorCode(signal.Data);
                 var cause = new NetherNetException($"nethernet: remote peer notified connection failure (code: {code})");
-                Close(cause);
+                Cancel(cause);
+                _ = Task.Run(() => Close(cause));
                 break;
             default:
                 throw new NetherNetException($"unknown signal type: {signal.Type}");
@@ -298,12 +502,78 @@ public sealed class Conn : IDisposable
         return s;
     }
 
-    public void Close() => Close(null);
+    private ulong BufferedAmount()
+    {
+        ulong total = 0;
+        foreach (var ch in SnapshotChannels())
+        {
+            if (ch is not null && ch.ReadyState == RTCDataChannelState.open)
+                total += ch.BufferedAmount;
+        }
+        return total;
+    }
+
+    private void Drain(int timeoutMs)
+    {
+        if (BufferedAmount() == 0)
+            return;
+        var sw = Stopwatch.StartNew();
+        while (BufferedAmount() != 0)
+        {
+            if (_cts.IsCancellationRequested)
+                return;
+            var remaining = timeoutMs - (int)sw.ElapsedMilliseconds;
+            if (remaining <= 0)
+                return;
+            if (_cts.Token.WaitHandle.WaitOne(Math.Min(DrainPollIntervalMs, remaining)))
+                return;
+        }
+        if (!_cts.IsCancellationRequested)
+            _cts.Token.WaitHandle.WaitOne(CloseLingerMs);
+    }
+
+    public void Close()
+    {
+        Drain(CloseDrainTimeoutMs);
+        Volatile.Write(ref _closing, 1);
+        if (!_cts.IsCancellationRequested)
+        {
+            foreach (var ch in SnapshotChannels())
+            {
+                try
+                {
+                    ch?.Close();
+                }
+                catch (Exception)
+                {
+                    // ignored.
+                }
+            }
+        }
+        Close(null);
+    }
+
+    public void Abort() => Close(null);
+
+    private void Cancel(Exception? cause)
+    {
+        if (cause is not null)
+            Interlocked.CompareExchange(ref _cause, cause, null);
+        try
+        {
+            _cts.Cancel();
+        }
+        catch (Exception)
+        {
+            // ignored.
+        }
+    }
 
     internal void Close(Exception? cause)
     {
         if (Interlocked.Exchange(ref _closed, 1) != 0) return;
-        _cause = cause;
+        if (cause is not null)
+            Interlocked.CompareExchange(ref _cause, cause, null);
         try
         {
             _cts.Cancel();
@@ -314,9 +584,10 @@ public sealed class Conn : IDisposable
         }
         Negotiator?.HandleClose(this);
 
-        foreach (var ch in SnapshotChannels())
+        var channels = SnapshotChannels();
+        foreach (var ch in channels)
         {
-            ch?.Close();
+            ch?.Stop();
         }
 
         try
@@ -327,6 +598,13 @@ public sealed class Conn : IDisposable
         {
             // ignored.
         }
+
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(ReadLoopEndTimeoutMs).ConfigureAwait(false);
+            foreach (var ch in channels)
+                ch?.EndRead();
+        });
     }
 
     public void Dispose()

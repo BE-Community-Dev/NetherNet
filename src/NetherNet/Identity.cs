@@ -1,3 +1,4 @@
+using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -11,18 +12,18 @@ public sealed class Identity
     public string Token = "";
     public string Domain = "";
 
-    public void Sign(Description desc)
+    public RemoteIdentity Sign(Description desc)
     {
         var payload = IdentityEncoding.GenerateFingerprints(desc.Dtls.Fingerprints);
         var detached = IdentityEncoding.SignDetachedJws(PrivateKey, payload);
-        desc.Identity = new IdentityData
+        return new RemoteIdentity
         {
             Assertion = new IdentityAssertion
             {
                 Fingerprints = detached,
                 Token = Token,
             },
-            IdentityProvider = new IdentityProvider
+            Provider = new IdentityProvider
             {
                 Domain = Domain,
                 Protocol = "default",
@@ -30,7 +31,10 @@ public sealed class Identity
         };
     }
 
-    public static Identity GenerateServerIdentity(ECDsa privateKey, string domain)
+    public static Identity SelfSignedIdentity(ECDsa privateKey, string domain)
+        => selfSignedIdentity(privateKey, domain, false);
+
+    private static Identity selfSignedIdentity(ECDsa privateKey, string domain, bool jwk)
     {
         var encodedPublicKey = IdentityEncoding.EncodePublicKey(privateKey);
         var now = DateTimeOffset.UtcNow;
@@ -38,7 +42,7 @@ public sealed class Identity
         {
             ["exp"] = now.AddMinutes(1).ToUnixTimeSeconds(),
             ["iat"] = now.ToUnixTimeSeconds(),
-            ["cpk"] = IdentityEncoding.PublicKeyToJwk(privateKey),
+            ["cpk"] = jwk ? IdentityEncoding.PublicKeyToJwk(privateKey) : JsonValue.Create(encodedPublicKey),
         };
         var payload = Encoding.UTF8.GetBytes(claims.ToJsonString());
         var header = new JsonObject
@@ -59,18 +63,35 @@ public sealed class Identity
             Domain = domain,
         };
     }
+
+    public static Identity ServerIdentity(ECDsa privateKey, string domain)
+        => selfSignedIdentity(privateKey, domain, true);
+
+    [Obsolete("Use ServerIdentity instead.")]
+    public static Identity GenerateServerIdentity(ECDsa privateKey, string domain)
+        => ServerIdentity(privateKey, domain);
 }
 
-public sealed class IdentityData
+public class RemoteIdentity
 {
     public IdentityAssertion Assertion = new();
-    public IdentityProvider IdentityProvider = new();
+    public IdentityProvider Provider = new();
+
+    // Compatibility alias for the earlier port's field name.
+    public IdentityProvider IdentityProvider
+    {
+        get => Provider;
+        set => Provider = value;
+    }
 
     public bool Valid()
     {
         static bool ValidJws(string s) => s != "" && s.Count(c => c == '.') == 2;
-        return ValidJws(Assertion.Token) && ValidJws(Assertion.Fingerprints) && IdentityProvider.Protocol == "default";
+        return ValidJws(Assertion.Token) && ValidJws(Assertion.Fingerprints) && Provider.Protocol == "default";
     }
+
+    public ECDsa PublicKey(bool selfSigned)
+        => Jwt.ClaimPublicKey(Assertion.Token, selfSigned);
 
     public void Verify(Description desc, ECDsa publicKey)
     {
@@ -90,33 +111,99 @@ public sealed class IdentityData
             ["assertion"] = assertionJson,
             ["idp"] = new JsonObject
             {
-                ["domain"] = IdentityProvider.Domain,
-                ["protocol"] = IdentityProvider.Protocol,
+                ["domain"] = Provider.Domain,
+                ["protocol"] = Provider.Protocol,
             },
         }.ToJsonString();
     }
 
-    public static IdentityData Parse(byte[] json)
+    public static RemoteIdentity Parse(byte[] json)
     {
-        var root = JsonNode.Parse(json)?.AsObject() ?? throw new NetherNetException("decode identity assertion: invalid JSON");
-        var assertionRaw = root["assertion"]?.GetValue<string>() ?? throw new NetherNetException("decode identity assertion: missing assertion");
-        var assertionObj = JsonNode.Parse(assertionRaw)?.AsObject() ?? throw new NetherNetException("decode identity assertion: invalid assertion");
-        var idp = root["idp"]?.AsObject() ?? new JsonObject();
-        var data = new IdentityData
+        JsonObject root;
+        try
+        {
+            root = JsonNode.Parse(json)?.AsObject() ?? throw new NetherNetException("decode identity assertion: invalid JSON");
+        }
+        catch (NetherNetException)
+        {
+            throw;
+        }
+        catch (Exception e)
+        {
+            throw new NetherNetException("decode identity assertion: invalid JSON", e);
+        }
+        var assertionNode = root["assertion"] ?? throw new NetherNetException("decode identity assertion: missing assertion");
+        string assertionRaw;
+        try
+        {
+            assertionRaw = assertionNode.GetValue<string>();
+        }
+        catch (Exception e)
+        {
+            throw new NetherNetException("decode identity assertion: invalid assertion", e);
+        }
+        JsonObject assertionObj;
+        try
+        {
+            assertionObj = JsonNode.Parse(assertionRaw)?.AsObject() ?? throw new NetherNetException("decode identity assertion: invalid assertion");
+        }
+        catch (NetherNetException)
+        {
+            throw;
+        }
+        catch (Exception e)
+        {
+            throw new NetherNetException("decode identity assertion: invalid assertion", e);
+        }
+        JsonObject idp;
+        try
+        {
+            idp = root["idp"] as JsonObject ?? new JsonObject();
+        }
+        catch (Exception)
+        {
+            idp = new JsonObject();
+        }
+        string domain = "";
+        string protocol = "";
+        try
+        {
+            domain = idp["domain"]?.GetValue<string>() ?? "";
+            protocol = idp["protocol"]?.GetValue<string>() ?? "";
+        }
+        catch (Exception e)
+        {
+            throw new NetherNetException("decode identity assertion: invalid idp", e);
+        }
+        var data = new RemoteIdentity
         {
             Assertion = new IdentityAssertion
             {
                 Fingerprints = assertionObj["fingerprints"]?.GetValue<string>() ?? "",
                 Token = assertionObj["token"]?.GetValue<string>() ?? "",
             },
-            IdentityProvider = new IdentityProvider
+            Provider = new IdentityProvider
             {
-                Domain = idp["domain"]?.GetValue<string>() ?? "",
-                Protocol = idp["protocol"]?.GetValue<string>() ?? "",
+                Domain = domain,
+                Protocol = protocol,
             },
         };
         if (!data.Valid()) throw new NetherNetException("malformed identity attribute");
         return data;
+    }
+}
+
+[Obsolete("Use RemoteIdentity instead.")]
+public sealed class IdentityData : RemoteIdentity
+{
+    public new static IdentityData Parse(byte[] json)
+    {
+        var parsed = RemoteIdentity.Parse(json);
+        return new IdentityData
+        {
+            Assertion = parsed.Assertion,
+            Provider = parsed.Provider,
+        };
     }
 }
 
@@ -134,6 +221,8 @@ public sealed class IdentityProvider
 
 public static class IdentityEncoding
 {
+    private const string EcPublicKeyOid = "1.2.840.10045.2.1";
+
     public static string Base64UrlEncode(byte[] data) => Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     public static byte[] Base64UrlDecode(string s)
@@ -171,6 +260,7 @@ public static class IdentityEncoding
             throw new NetherNetException("parse fingerprints assertion: invalid compact serialization");
         if (segments[1] != "")
             throw new NetherNetException("parse fingerprints assertion: unexpected inline payload");
+        ValidateEs384Header(segments[0], "parse fingerprints assertion");
         var signingInput = Encoding.ASCII.GetBytes(segments[0] + "." + Base64UrlEncode(payload));
         byte[] signature;
         try
@@ -183,6 +273,21 @@ public static class IdentityEncoding
         }
         if (!key.VerifyData(signingInput, signature, HashAlgorithmName.SHA384))
             throw new NetherNetException("verify fingerprints assertion: signature mismatch");
+    }
+
+    private static void ValidateEs384Header(string encodedHeader, string context)
+    {
+        JsonObject? header;
+        try
+        {
+            header = JsonNode.Parse(Base64UrlDecode(encodedHeader))?.AsObject();
+        }
+        catch (Exception e)
+        {
+            throw new NetherNetException($"{context}: invalid header", e);
+        }
+        if (header is null || header["alg"]?.GetValue<string>() != "ES384")
+            throw new NetherNetException($"{context}: unsupported signature algorithm");
     }
 
     public static byte[] GenerateFingerprints(List<DtlsFingerprint> fingerprints)
@@ -209,48 +314,122 @@ public static class IdentityEncoding
     public static JsonObject PublicKeyToJwk(ECDsa key)
     {
         var p = key.ExportParameters(false);
+        var size = (key.KeySize + 7) / 8;
         return new JsonObject
         {
             ["kty"] = "EC",
             ["crv"] = "P-384",
-            ["x"] = Base64UrlEncode(ToFixed(p.Q.X)),
-            ["y"] = Base64UrlEncode(ToFixed(p.Q.Y)),
+            ["x"] = Base64UrlEncode(ToFixed(p.Q.X, size)),
+            ["y"] = Base64UrlEncode(ToFixed(p.Q.Y, size)),
         };
     }
 
-    private static byte[] ToFixed(byte[]? value) => value ?? Array.Empty<byte>();
+    private static byte[] ToFixed(byte[]? value, int size)
+    {
+        value ??= Array.Empty<byte>();
+        if (value.Length == size) return value;
+        var result = new byte[size];
+        if (value.Length > size) throw new NetherNetException("invalid EC coordinate length");
+        Array.Copy(value, 0, result, size - value.Length, value.Length);
+        return result;
+    }
 
     public static ECDsa ParsePublicKey(JsonNode? node)
     {
         if (node is null) throw new NetherNetException("nil cpk claim");
         if (node is JsonObject obj)
         {
-            var kty = obj["kty"]?.GetValue<string>();
-            var crv = obj["crv"]?.GetValue<string>();
-            var x = obj["x"]?.GetValue<string>();
-            var y = obj["y"]?.GetValue<string>();
-            if (kty != "EC") throw new NetherNetException($"invalid key type: {kty}, expected EC");
+            string? kty, crv, x, y;
+            try
+            {
+                kty = obj["kty"]?.GetValue<string>();
+                crv = obj["crv"]?.GetValue<string>();
+                x = obj["x"]?.GetValue<string>();
+                y = obj["y"]?.GetValue<string>();
+            }
+            catch (Exception e)
+            {
+                throw new NetherNetException("invalid JWK", e);
+            }
+            if (kty != "EC")
+            {
+                var typeName = kty == "RSA" ? "*rsa.PublicKey" : kty == "oct" ? "[]uint8" : $"JWK({kty})";
+                throw new NetherNetException($"invalid key type: {typeName}, expected *ecdsa.PublicKey");
+            }
             if (crv != "P-384") throw new NetherNetException($"invalid curve: {crv}, expected P-384");
             if (x is null || y is null) throw new NetherNetException("invalid JWK: missing x or y");
-            var key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
-            key.ImportParameters(new ECParameters
+            try
             {
-                Curve = ECCurve.NamedCurves.nistP384,
-                Q = new ECPoint
+                var xBytes = Base64UrlDecode(x);
+                var yBytes = Base64UrlDecode(y);
+                if (xBytes.Length != 48 || yBytes.Length != 48)
+                    throw new NetherNetException("invalid JWK: coordinate length");
+                var key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+                key.ImportParameters(new ECParameters
                 {
-                    X = Base64UrlDecode(x),
-                    Y = Base64UrlDecode(y),
-                },
-            });
-            return key;
+                    Curve = ECCurve.NamedCurves.nistP384,
+                    Q = new ECPoint
+                    {
+                        X = xBytes,
+                        Y = yBytes,
+                    },
+                });
+                return key;
+            }
+            catch (NetherNetException)
+            {
+                throw;
+            }
+            catch (Exception e)
+            {
+                throw new NetherNetException("invalid JWK", e);
+            }
         }
         if (node is JsonValue value && value.TryGetValue<string>(out var s))
         {
-            var key = ECDsa.Create();
-            key.ImportSubjectPublicKeyInfo(Convert.FromBase64String(s), out _);
-            return key;
+            byte[] der;
+            try
+            {
+                der = Convert.FromBase64String(s);
+            }
+            catch (FormatException e)
+            {
+                throw new NetherNetException("decode base64", e);
+            }
+            var keyType = TryGetSpkiKeyType(der);
+            if (keyType is not null && keyType != EcPublicKeyOid)
+            {
+                var name = keyType == "1.2.840.113549.1.1.1" ? "*rsa.PublicKey" : $"OID {keyType}";
+                throw new NetherNetException($"invalid key type: {name}, expected *ecdsa.PublicKey");
+            }
+            try
+            {
+                var key = ECDsa.Create();
+                key.ImportSubjectPublicKeyInfo(der, out _);
+                return key;
+            }
+            catch (Exception e)
+            {
+                throw new NetherNetException("parse PKIX public key", e);
+            }
         }
         throw new NetherNetException("invalid JSON value, expected an object or a string");
+    }
+
+    private static string? TryGetSpkiKeyType(byte[] der)
+    {
+        try
+        {
+            var reader = new AsnReader(der, AsnEncodingRules.DER);
+            var spki = reader.ReadSequence();
+            var algorithm = spki.ReadSequence();
+            var oid = algorithm.ReadObjectIdentifier();
+            return oid;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 }
 
@@ -261,16 +440,40 @@ public static class Jwt
         var segments = token.Split('.');
         if (segments.Length != 3)
             throw new NetherNetException("parse JWT token: invalid compact serialization");
+        if (segments[0].Length == 0 || segments[1].Length == 0 || segments[2].Length == 0)
+            throw new NetherNetException("parse JWT token: invalid compact serialization");
+
+        string algorithm;
+        try
+        {
+            var header = JsonNode.Parse(IdentityEncoding.Base64UrlDecode(segments[0]))?.AsObject()
+                ?? throw new NetherNetException("parse JWT token: invalid header");
+            algorithm = header["alg"]?.GetValue<string>() ?? "";
+        }
+        catch (NetherNetException)
+        {
+            throw;
+        }
+        catch (Exception e)
+        {
+            throw new NetherNetException("parse JWT token: invalid header", e);
+        }
+        if (algorithm != "ES384" && algorithm != "RS256")
+            throw new NetherNetException($"parse JWT token: unsupported signature algorithm: {algorithm}");
 
         JsonObject payload;
         try
         {
-            payload = JsonNode.Parse(Base64Url(segments[1]))?.AsObject()
+            payload = JsonNode.Parse(IdentityEncoding.Base64UrlDecode(segments[1]))?.AsObject()
                 ?? throw new NetherNetException("extract JWT claims: invalid payload");
         }
-        catch (JsonException e)
+        catch (NetherNetException)
         {
-            throw new NetherNetException("extract JWT claims: invalid JSON", e);
+            throw;
+        }
+        catch (Exception e)
+        {
+            throw new NetherNetException("extract JWT claims: invalid payload", e);
         }
 
         var publicKey = IdentityEncoding.ParsePublicKey(payload["cpk"]);
@@ -280,33 +483,45 @@ public static class Jwt
         }
         else
         {
+            if (algorithm != "ES384")
+                throw new NetherNetException("verify JWT claims: signature mismatch");
+            byte[] signature;
+            try
+            {
+                signature = IdentityEncoding.Base64UrlDecode(segments[2]);
+            }
+            catch (FormatException e)
+            {
+                throw new NetherNetException("verify JWT claims: invalid signature encoding", e);
+            }
             var signingInput = Encoding.ASCII.GetBytes(segments[0] + "." + segments[1]);
-            if (!publicKey.VerifyData(signingInput, IdentityEncoding.Base64UrlDecode(segments[2]), HashAlgorithmName.SHA384))
+            if (!publicKey.VerifyData(signingInput, signature, HashAlgorithmName.SHA384))
                 throw new NetherNetException("verify JWT claims: signature mismatch");
         }
         return publicKey;
     }
 
-    private static byte[] Base64Url(string s) => IdentityEncoding.Base64UrlDecode(s);
-
     private static void ValidateTimeClaims(JsonObject payload)
     {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        if (TryGetLong(payload, "exp", out var exp) && now >= exp)
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+        const double leeway = 60.0;
+        if (TryGetDouble(payload, "exp", out var exp) && now - leeway > exp)
             throw new NetherNetException("validate JWT claims: token has expired");
-        if (TryGetLong(payload, "nbf", out var nbf) && now < nbf)
+        if (TryGetDouble(payload, "nbf", out var nbf) && now + leeway < nbf)
             throw new NetherNetException("validate JWT claims: token is not yet valid");
+        if (TryGetDouble(payload, "iat", out var iat) && now + leeway < iat)
+            throw new NetherNetException("validate JWT claims: token was issued in the future");
     }
 
-    private static bool TryGetLong(JsonObject payload, string name, out long value)
+    private static bool TryGetDouble(JsonObject payload, string name, out double value)
     {
         value = 0;
         var node = payload[name];
         if (node is null) return false;
         if (node is JsonValue v)
         {
-            if (v.TryGetValue<long>(out value)) return true;
-            if (v.TryGetValue<double>(out var d)) { value = (long)d; return true; }
+            if (v.TryGetValue<double>(out value)) return true;
+            if (v.TryGetValue<long>(out var l)) { value = l; return true; }
         }
         return false;
     }
